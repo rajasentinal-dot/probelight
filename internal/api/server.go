@@ -11,8 +11,8 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"sync"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rajasentinal-dot/probelight/internal/httpmsg"
@@ -22,6 +22,7 @@ import (
 	"github.com/rajasentinal-dot/probelight/internal/report"
 	"github.com/rajasentinal-dot/probelight/internal/scan"
 	"github.com/rajasentinal-dot/probelight/internal/sender"
+	"github.com/rajasentinal-dot/probelight/internal/session"
 	"github.com/rajasentinal-dot/probelight/internal/store"
 	"github.com/rajasentinal-dot/probelight/internal/tools"
 )
@@ -30,14 +31,16 @@ import (
 var uiFS embed.FS
 
 type Server struct {
-	Store    *store.Store
-	Proxy    *proxy.Proxy
-	Client   *sender.Client
-	Engine   *scan.Engine
-	OAST     *oast.Server
-	Scope    func() store.Scope
-	SetScope func(store.Scope) error
-	Token    string // required in the X-Probelight-Token header or ?token=
+	Store     *store.Store
+	Proxy     *proxy.Proxy
+	Client    *sender.Client
+	Engine    *scan.Engine
+	OAST      *oast.Server
+	Scope     func() store.Scope
+	SetScope  func(store.Scope) error
+	SignIn    func() session.Config // with secrets
+	SetSignIn func(session.Config) error
+	Token     string // required in the X-Probelight-Token header or ?token=
 
 	repeater *Repeater
 	events   *events
@@ -106,6 +109,8 @@ func (s *Server) routes() {
 	m.HandleFunc("/api/scan/start", h(s.scanStart))
 	m.HandleFunc("/api/scan/stop", h(s.scanStop))
 	m.HandleFunc("/api/scan/progress", h(s.scanProgress))
+	m.HandleFunc("/api/signin", h(s.signIn))
+	m.HandleFunc("/api/signin/test", h(s.signInTest))
 	m.HandleFunc("/api/issues", h(s.issues))
 	m.HandleFunc("/api/issue/", h(s.issue))
 	m.HandleFunc("/api/oast", h(s.oastHandler))
@@ -425,6 +430,55 @@ func (s *Server) scanStart(_ http.ResponseWriter, r *http.Request) (any, error) 
 		return nil, err
 	}
 	return map[string]bool{"ok": true}, nil
+}
+
+// signIn reads or saves the sign-in settings. Secrets go in and never come
+// back out: the reply only says whether one is held.
+func (s *Server) signIn(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if r.Method == "POST" {
+		in, err := body[session.Config](r)
+		if err != nil {
+			return nil, err
+		}
+		in = in.WithSecretsFrom(s.SignIn())
+		if err := in.Validate(); err != nil {
+			return nil, err
+		}
+		if err := s.SetSignIn(in); err != nil {
+			return nil, err
+		}
+	}
+	c := s.SignIn()
+	return map[string]any{"config": c.Redacted(), "hasPassword": c.Password != "", "hasSession": c.Cookie != "" || c.Headers != ""}, nil
+}
+
+// signInTest signs in once with the saved settings and reports how the
+// session was recognised.
+func (s *Server) signInTest(_ http.ResponseWriter, r *http.Request) (any, error) {
+	in, err := body[struct {
+		URL string `json:"url"`
+	}](r)
+	if err != nil {
+		return nil, err
+	}
+	t, u, err := sender.TargetFromURL(in.URL)
+	if err != nil {
+		return nil, fmt.Errorf("target URL: %w", err)
+	}
+	c := s.SignIn()
+	if !c.Enabled {
+		return nil, errors.New("turn the sign-in on first")
+	}
+	if !s.Scope().Contains(t, u.Path) {
+		return nil, fmt.Errorf("%s%s is not in scope: add it first", t.Origin(), u.Path)
+	}
+	ses, err := session.New(s.Client, c, s.Scope(), t, u.Path)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	return ses.Start(ctx)
 }
 
 func (s *Server) scanStop(_ http.ResponseWriter, r *http.Request) (any, error) {

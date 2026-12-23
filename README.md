@@ -21,6 +21,7 @@ program with a browser-based console: no runtime, no install step, no account.
 | **Repeater** | Re-send and hand-edit any request; see timing and length. |
 | **Intruder** | Automated payload attacks — sniper, battering-ram, pitchfork, cluster-bomb — with number/brute-force/list payloads, payload processing, grep-match and extract. |
 | **Scanner** | Crawler + passive checks (headers, cookies, secrets, info disclosure) and active checks: reflected XSS, SQL injection (error/boolean/time), OS command injection, path traversal, open redirect, SSTI, SSRF. |
+| **Signed-in scanning** | Scans pages behind a login with a login form, a login API or a session from your browser. Signs in again when the target drops the session, and repeats the checks that were interrupted. See [docs/SIGN-IN.md](docs/SIGN-IN.md). |
 | **OAST** | Built-in out-of-band interaction server (HTTP + DNS) to confirm blind command injection and SSRF. |
 | **Decoder** | Chained encode/decode/hash — URL, Base64, hex, HTML, Unicode, gzip, JWT — with smart auto-detect. |
 | **Comparer** | Word- and line-level diff of two responses. |
