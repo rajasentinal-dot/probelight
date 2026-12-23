@@ -1,0 +1,6 @@
+/probelight
+/probelight.exe
+*.plproj
+*.plproj-wal
+*.plproj-shm
+/dist/
