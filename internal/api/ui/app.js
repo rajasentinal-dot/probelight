@@ -307,34 +307,102 @@ register("scanner", "Scanner", main => {
   const url = E("input", { placeholder: "https://target.example/app/", style: "flex:1" });
   const crawl = chk(true), passive = chk(true), active = chk(true);
   const maxPages = E("input", { type: "number", value: 300, style: "width:6rem" });
+  const signed = chk(false);
+  const signIn = signInCard(() => url.value, on => { signed.checked = on; });
   const start = E("button", { class: "primary", onclick: begin }, "Start scan ▶");
   const stop = E("button", { onclick: () => api("/scan/stop", { method: "POST" }) }, "Stop");
   const prog = E("div", { class: "hint" });
   main.append(E("div", { class: "card" },
     E("div", { class: "row" }, E("label", { class: "field", style: "flex:1" }, "Target URL (must be in scope)", url)),
     E("div", { class: "row" },
-      lbl(crawl, "Crawl"), lbl(passive, "Passive checks"), lbl(active, "Active checks"),
+      lbl(crawl, "Crawl"), lbl(passive, "Passive checks"), lbl(active, "Active checks"), lbl(signed, "Signed in"),
       E("label", { class: "field" }, "Max pages", maxPages), start, stop),
     prog));
+  main.append(signIn);
   const issuesCard = E("div", { class: "card" });
   main.append(issuesCard);
   async function begin() {
     try {
-      await api("/scan/start", { method: "POST", body: { url: url.value, options: { crawl: crawl.checked, passive: passive.checked, active: active.checked, maxPages: +maxPages.value } } });
+      await api("/scan/start", { method: "POST", body: { url: url.value, options: { crawl: crawl.checked, passive: passive.checked, active: active.checked, signIn: signed.checked, maxPages: +maxPages.value } } });
       toast("Scan started");
     } catch (e) { toast(e.message, true); }
   }
   function showProgress(p) {
+    const ses = p.signIns ? ` · signed in${p.signIns > 1 ? " (" + p.signIns + " times)" : ""}` : "";
     prog.textContent = p.running
-      ? `${p.phase} · pages ${p.pages} · audited ${p.audited}/${p.queued} · issues ${p.issues}`
-      : (p.phase === "stopped" ? "stopped" : (p.phase === "done" ? "finished" : "idle")) + ` · issues ${p.issues}`;
-    start.disabled = p.running; 
+      ? `${p.phase}${ses} · pages ${p.pages} · audited ${p.audited}/${p.queued} · issues ${p.issues}`
+      : (p.phase === "stopped" ? "stopped" : (p.phase === "done" ? "finished" : p.phase === "failed" ? "failed: " + p.message : "idle")) + (p.phase ? ses : "") + ` · issues ${p.issues}`;
+    if (p.skipped && p.skipped.length)
+      prog.append(E("details", {}, E("summary", {}, p.skipped.length + " request(s) skipped to protect the session"), ...p.skipped.map(x => E("div", { class: "mono" }, x))));
+    start.disabled = p.running;
   }
   async function refresh() { const { issues } = await api("/issues"); issuesCard.innerHTML = ""; issuesCard.append(E("strong", {}, "Findings"), issueTable(issues)); }
   on("scan", showProgress); on("issue", refresh);
   api("/scan/progress").then(showProgress).catch(() => {});
   refresh().catch(() => {});
 });
+// Sign-in settings. Secrets are sent to the local server and never read back.
+function signInCard(target, onState) {
+  const card = E("div", { class: "card" });
+  const inp = (ph, w) => E("input", { placeholder: ph || "", style: w ? "width:" + w : "width:100%" });
+  const fld = (label, el, flex) => E("label", { class: "field", style: flex ? "flex:1;min-width:14rem" : "" }, label, el);
+  const mode = E("select", {}, ...[["form", "Login form"], ["request", "Login API (JSON or form body)"], ["manual", "Session from my browser"]].map(([v, l]) => E("option", { value: v }, l)));
+  const f = {
+    loginUrl: inp("https://target.example/login"), username: inp("test account"), password: inp(),
+    userField: inp("automatic"), passField: inp("automatic"),
+    body: E("textarea", { rows: 2, placeholder: '{"username":"{{username}}","password":"{{password}}"}' }), tokenField: inp("automatic, e.g. data.token"),
+    cookie: inp("sessionid=…; other=…"), headers: E("textarea", { rows: 2, placeholder: "Authorization: Bearer …" }),
+    checkUrl: inp("automatic, e.g. https://target.example/account"), inText: inp("automatic"), outText: inp("automatic"),
+    avoid: E("textarea", { rows: 2, placeholder: "/admin/reset\n/billing" }),
+  };
+  f.password.type = "password"; f.password.autocomplete = "new-password";
+  f.cookie.type = "password"; f.cookie.autocomplete = "off";
+  const login = fld("Login URL", f.loginUrl, true);
+  const creds = E("div", { class: "row" }, fld("Username", f.username, true), fld("Password", f.password, true));
+  const forForm = E("div", { class: "row" }, fld("Username field name", f.userField, true), fld("Password field name", f.passField, true));
+  const forApi = E("div", { class: "row" }, fld("Request body", f.body, true), fld("Token field in the reply", f.tokenField, true));
+  const forManual = E("div", { class: "row" }, fld("Cookie", f.cookie, true), fld("Headers, one per line", f.headers, true));
+  const status = E("div", { class: "hint", role: "status" });
+  const toggle = (el, on) => { el.style.display = on ? "" : "none"; };
+  function show() {
+    const m = mode.value;
+    login.firstChild.textContent = m === "manual" ? "Site the session is for" : "Login URL";
+    toggle(creds, m !== "manual"); toggle(forForm, m === "form"); toggle(forApi, m === "request"); toggle(forManual, m === "manual");
+  }
+  mode.onchange = show;
+  const test = E("button", { class: "primary", onclick: () => save(true) }, "Save and test sign-in");
+  function fill(r) {
+    const c = r.config;
+    if (c.mode) mode.value = c.mode;
+    for (const k in f) if (!["password", "cookie", "headers"].includes(k)) f[k].value = c[k] || "";
+    f.password.value = f.cookie.value = f.headers.value = "";
+    f.password.placeholder = r.hasPassword ? "kept in memory" : "";
+    f.cookie.placeholder = r.hasSession ? "kept in memory" : "sessionid=…; other=…";
+    show();
+  }
+  async function save(andTest) {
+    const body = { enabled: true, mode: mode.value };
+    for (const k in f) body[k] = f[k].value;
+    test.disabled = true; status.textContent = andTest ? "signing in…" : "";
+    try {
+      fill(await api("/signin", { method: "POST", body })); onState(true);
+      if (!andTest) { status.textContent = "Saved."; return; }
+      const r = await api("/signin/test", { method: "POST", body: { url: target() || body.loginUrl } });
+      status.textContent = "✓ Signed in. Recognised by " + r.how + ", checked at " + r.checkUrl;
+    } catch (e) { status.textContent = "✗ " + e.message; }
+    finally { test.disabled = false; }
+  }
+  card.append(E("details", {}, E("summary", {}, E("strong", {}, "Sign-in"), " for pages behind a login"),
+    E("p", { class: "hint" }, "Use a test account you can afford to change: a signed-in scan submits forms as that user. Sign-out, password and account-closing requests are skipped. What you enter here is kept in memory only, but recorded requests in the project file do contain session cookies."),
+    E("div", { class: "row" }, fld("How to sign in", mode), login), creds, forForm, forApi, forManual,
+    E("details", {}, E("summary", { class: "hint" }, "Recognising the session, and pages to avoid"),
+      E("div", { class: "row" }, fld("Check page (needs a login)", f.checkUrl, true), fld("Text shown only when signed in", f.inText, true), fld("Text shown only when signed out", f.outText, true)),
+      fld("Never request addresses containing (one per line)", f.avoid)),
+    E("div", { class: "row", style: "margin-top:.5rem" }, test, E("button", { onclick: () => save(false) }, "Save")), status));
+  show();
+  api("/signin").then(r => { fill(r); onState(!!r.config.enabled); }).catch(() => {});
+  return card;
+}
 function chk(v) { const c = E("input", { type: "checkbox" }); c.checked = v; return c; }
 function lbl(c, t) { return E("label", { class: "row", style: "gap:.3rem" }, c, t); }
 

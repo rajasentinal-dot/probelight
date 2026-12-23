@@ -27,6 +27,7 @@ import (
 	"github.com/rajasentinal-dot/probelight/internal/proxy"
 	"github.com/rajasentinal-dot/probelight/internal/scan"
 	"github.com/rajasentinal-dot/probelight/internal/sender"
+	"github.com/rajasentinal-dot/probelight/internal/session"
 	"github.com/rajasentinal-dot/probelight/internal/store"
 )
 
@@ -96,6 +97,23 @@ func run() error {
 		return st.Put("scope", s)
 	}
 
+	// Sign-in settings are kept in the project file without their secrets,
+	// which stay in memory until Probelight exits.
+	var signInMu sync.RWMutex
+	var signIn session.Config
+	_ = st.Load("signIn", &signIn)
+	getSignIn := func() session.Config {
+		signInMu.RLock()
+		defer signInMu.RUnlock()
+		return signIn
+	}
+	setSignIn := func(c session.Config) error {
+		signInMu.Lock()
+		signIn = c
+		signInMu.Unlock()
+		return st.Put("signIn", c.Redacted())
+	}
+
 	client := sender.New()
 	client.Verify = *verify
 	client.Upstream = *upstream
@@ -116,13 +134,14 @@ func run() error {
 
 	engine := scan.NewEngine(client, st, oastSrv)
 	engine.Scope = getScope
+	engine.SignIn = getSignIn
 
 	// Passive checks run on all proxy traffic.
 	px.OnFlow = func(f *store.Flow, rq *httpmsgReq, rs *httpmsgResp) { engine.Record(f, rq, rs) }
 
 	srv := api.New(&api.Server{
 		Store: st, Proxy: px, Client: client, Engine: engine, OAST: oastSrv,
-		Scope: getScope, SetScope: setScope, Token: newToken(),
+		Scope: getScope, SetScope: setScope, SignIn: getSignIn, SetSignIn: setSignIn, Token: newToken(),
 	})
 
 	if err := px.Listen(*proxyAddr); err != nil {

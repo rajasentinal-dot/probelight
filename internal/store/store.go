@@ -186,7 +186,7 @@ type SiteEntry struct {
 }
 
 func (s *Store) SiteMap() ([]SiteEntry, error) {
-	rows, err := s.db.Query(`SELECT host,port,tls,path,group_concat(DISTINCT method),count(*),max(id),status FROM flows WHERE source IN('proxy','crawler','import') GROUP BY host,port,tls,path ORDER BY host,port,path LIMIT 20000`)
+	rows, err := s.db.Query(`SELECT host,port,tls,path,group_concat(DISTINCT method),count(*),max(id),status FROM flows WHERE source IN('proxy','crawler','signed-in','import') GROUP BY host,port,tls,path ORDER BY host,port,path LIMIT 20000`)
 	if err != nil {
 		return nil, err
 	}
@@ -205,8 +205,10 @@ func (s *Store) SiteMap() ([]SiteEntry, error) {
 }
 
 // ScanSeeds returns the ids of captured requests under origin and path prefix.
-func (s *Store) ScanSeeds(t sender.Target, prefix string) ([]int64, error) {
-	rows, err := s.db.Query(`SELECT max(id) FROM flows WHERE host=? AND port=? AND tls=? AND source IN('proxy','crawler','import') AND substr(path,1,length(?))=? GROUP BY method,path,query,req ORDER BY 1`, t.Host, t.Port, t.TLS, prefix, prefix)
+// Pages found by a signed-in crawl carry that session's cookies, so they are
+// only seeds for another signed-in scan.
+func (s *Store) ScanSeeds(t sender.Target, prefix string, signedIn bool) ([]int64, error) {
+	rows, err := s.db.Query(`SELECT max(id) FROM flows WHERE host=? AND port=? AND tls=? AND (source IN('proxy','crawler','import') OR ? AND source='signed-in') AND substr(path,1,length(?))=? GROUP BY method,path,query,req ORDER BY 1`, t.Host, t.Port, t.TLS, signedIn, prefix, prefix)
 	if err != nil {
 		return nil, err
 	}

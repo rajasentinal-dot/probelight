@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"html"
 	"net/url"
 	"regexp"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/rajasentinal-dot/probelight/internal/httpmsg"
 	"github.com/rajasentinal-dot/probelight/internal/sender"
+	"github.com/rajasentinal-dot/probelight/internal/session"
 	"github.com/rajasentinal-dot/probelight/internal/store"
 )
 
@@ -22,88 +24,157 @@ var (
 	reValue  = regexp.MustCompile(`(?i)\bvalue\s*=\s*["']?([^"'>]*)`)
 )
 
-// Crawl visits in-scope pages starting from seed, follows links and submits
-// discovered GET forms, and records each exchange. It stays within scope and
-// stops at maxPages.
-func Crawl(ctx context.Context, c *sender.Client, st *store.Store, scope store.Scope, seed sender.Target, seedPath string, maxPages int, record func(*store.Flow, *httpmsg.Request, *httpmsg.Response)) int {
-	type job struct {
-		t sender.Target
-		r *httpmsg.Request
+const (
+	crawlWave    = 24 // pages fetched before the session is verified
+	crawlWorkers = 6
+)
+
+// Crawl visits in-scope pages starting from seed, follows links and redirects,
+// submits discovered forms, and records each exchange. It stays within scope
+// and stops at maxPages.
+//
+// With a session, pages are fetched in waves and a wave only counts when the
+// session was live before and after it. A wave that lost the session is
+// repeated one request at a time, which also reveals a request that ends the
+// session by itself, such as a sign-out link with an unusual name.
+func Crawl(ctx context.Context, c *sender.Client, sess *session.Session, st *store.Store, scope store.Scope, seed sender.Target, seedPath string, maxPages int, record func(*store.Flow, *httpmsg.Request, *httpmsg.Response)) (int, error) {
+	type visit struct {
+		target
+		flow *store.Flow
+		resp *httpmsg.Response
 	}
 	seen := map[string]bool{}
-	var mu sync.Mutex
-	queue := make(chan job, 4096)
+	var queue []target
+	push := func(x target) {
+		if !scope.Contains(x.t, x.r.Path()) {
+			return
+		}
+		key := x.t.Origin() + " " + x.r.Method + " " + x.r.Target
+		if seen[key] || len(seen) > maxPages*4 {
+			return
+		}
+		seen[key] = true
+		x.r.Headers.Set("Host", x.t.HostHeader())
+		if sess != nil && sess.Avoid(x.t, x.r) != "" {
+			return
+		}
+		queue = append(queue, x)
+	}
+	if seedPath == "" {
+		seedPath = "/"
+	}
 	first := &httpmsg.Request{Method: "GET", Target: seedPath, Proto: "HTTP/1.1"}
 	first.Headers.Set("Host", seed.HostHeader())
 	first.Headers.Set("Accept", "text/html,*/*")
-	seen[seed.Origin()+" GET "+seedPath] = true
-	queue <- job{seed, first}
+	push(target{seed, first})
 
-	var count int
-	var wg sync.WaitGroup
-	done := ctx.Done()
-	push := func(t sender.Target, r *httpmsg.Request) {
-		if !scope.Contains(t, r.Path()) {
-			return
-		}
-		key := t.Origin() + " " + r.Method + " " + r.Target
-		mu.Lock()
-		dup := seen[key] || len(seen) > maxPages*4
-		seen[key] = true
-		mu.Unlock()
-		if dup {
-			return
-		}
-		select {
-		case queue <- job{t, r}:
-		default: // queue full: drop
-		}
+	source := "crawler"
+	if sess != nil {
+		source = "signed-in"
 	}
-	for w := 0; w < 6; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case <-done:
-					return
-				case j := <-queue:
-					mu.Lock()
-					if count >= maxPages {
-						mu.Unlock()
-						return
-					}
-					count++
-					mu.Unlock()
-					r := j.r
-					r.Headers.Set("Host", j.t.HostHeader())
-					res, err := c.Send(ctx, j.t, r.Bytes(), false)
-					f := store.NewFlow("crawler", j.t, r)
+	fetch := func(x target) visit {
+		v := visit{target: x}
+		var res *sender.Result
+		var err error
+		if sess != nil {
+			res, v.r, err = sess.Send(ctx, x.t, x.r, nil)
+		} else {
+			res, err = c.Send(ctx, x.t, x.r.Bytes(), false)
+		}
+		v.flow = store.NewFlow(source, x.t, v.r)
+		if err != nil {
+			v.flow.Error = err.Error()
+			return v
+		}
+		v.resp = res.Resp
+		v.flow.SetResponse(res.Resp, res.Duration)
+		return v
+	}
+
+	count := 0
+	for len(queue) > 0 && count < maxPages && ctx.Err() == nil {
+		n := min(len(queue), crawlWave, maxPages-count)
+		wave := queue[:n]
+		queue = queue[n:]
+		done := make([]visit, n)
+		gen := 0
+		if sess != nil {
+			gen = sess.Gen()
+		}
+		var wg sync.WaitGroup
+		slots := make(chan struct{}, crawlWorkers)
+		for i, x := range wave {
+			slots <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				done[i] = fetch(x)
+				<-slots
+			}()
+		}
+		wg.Wait()
+		if sess != nil {
+			if err := sess.Verify(ctx, gen); err != nil {
+				return count, err
+			}
+			if sess.Gen() != gen {
+				done = done[:0]
+				for _, x := range wave {
+					v, ended, err := alone(ctx, sess, func() visit { return fetch(x) })
 					if err != nil {
-						f.Error = err.Error()
-						_ = st.AddFlow(f)
+						return count, err
+					}
+					if ended {
+						sess.MarkEnder(x.t, x.r)
 						continue
 					}
-					f.SetResponse(res.Resp, res.Duration)
-					_ = st.AddFlow(f)
-					record(f, r, res.Resp)
-					if res.Resp.ContentType() == "text/html" {
-						links, forms := extract(j.t, r.Target, string(res.Resp.Decoded()))
-						for _, l := range links {
-							push(l.t, l.r)
-						}
-						for _, fr := range forms {
-							push(fr.t, fr.r)
-						}
-					}
-				default:
-					return
+					done = append(done, v)
 				}
 			}
-		}()
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		for _, v := range done {
+			count++
+			_ = st.AddFlow(v.flow)
+			if v.resp == nil {
+				continue
+			}
+			record(v.flow, v.r, v.resp)
+			if v.resp.Status >= 300 && v.resp.Status < 400 {
+				if l, ok := resolveLink(baseURL(v.t, v.r.Target), v.resp.Headers.Get("Location")); ok {
+					push(l)
+				}
+			}
+			if v.resp.ContentType() == "text/html" {
+				links, forms := extract(v.t, v.r.Target, string(v.resp.Decoded()))
+				for _, l := range links {
+					push(l)
+				}
+				for _, f := range forms {
+					push(f)
+				}
+			}
+		}
 	}
-	wg.Wait()
-	return count
+	return count, nil
+}
+
+// alone runs f with nothing else using the session and verifies the session
+// afterwards. When the session ends twice in a row, f is what ends it.
+func alone[T any](ctx context.Context, sess *session.Session, f func() T) (out T, ended bool, err error) {
+	for range 2 {
+		gen := sess.Gen()
+		out = f()
+		if err = sess.Verify(ctx, gen); err != nil {
+			return out, false, err
+		}
+		if sess.Gen() == gen {
+			return out, false, nil
+		}
+	}
+	return out, true, nil
 }
 
 type target struct {
@@ -111,35 +182,44 @@ type target struct {
 	r *httpmsg.Request
 }
 
-func extract(base sender.Target, basePath, body string) (links, forms []target) {
-	bu := &url.URL{Scheme: base.Scheme(), Host: base.HostHeader(), Path: "/"}
-	if p, err := url.Parse(base.Origin() + basePath); err == nil {
-		bu = p
+func baseURL(t sender.Target, target string) *url.URL {
+	if p, err := url.Parse(t.Origin() + target); err == nil {
+		return p
 	}
+	return &url.URL{Scheme: t.Scheme(), Host: t.HostHeader(), Path: "/"}
+}
+
+func resolveLink(base *url.URL, raw string) (target, bool) {
+	raw = strings.TrimSpace(html.UnescapeString(raw))
+	if raw == "" || strings.HasPrefix(raw, "#") {
+		return target{}, false
+	}
+	u, err := base.Parse(raw) // leaves javascript:, mailto: and the like with their own scheme
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return target{}, false
+	}
+	t, _, err := sender.TargetFromURL(u.String())
+	if err != nil {
+		return target{}, false
+	}
+	r := &httpmsg.Request{Method: "GET", Target: u.RequestURI(), Proto: "HTTP/1.1"}
+	r.Headers.Set("Accept", "text/html,*/*")
+	return target{t, r}, true
+}
+
+func extract(base sender.Target, basePath, body string) (links, forms []target) {
+	bu := baseURL(base, basePath)
 	add := func(raw string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || strings.HasPrefix(raw, "#") || strings.HasPrefix(strings.ToLower(raw), "javascript:") ||
-			strings.HasPrefix(strings.ToLower(raw), "mailto:") || strings.HasPrefix(strings.ToLower(raw), "data:") || strings.HasPrefix(strings.ToLower(raw), "tel:") {
-			return
+		if l, ok := resolveLink(bu, raw); ok {
+			links = append(links, l)
 		}
-		u, err := bu.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			return
-		}
-		t, _, err := sender.TargetFromURL(u.String())
-		if err != nil {
-			return
-		}
-		r := &httpmsg.Request{Method: "GET", Target: u.RequestURI(), Proto: "HTTP/1.1"}
-		r.Headers.Set("Accept", "text/html,*/*")
-		links = append(links, target{t, r})
 	}
 	// Forms first, so their inputs are not double-counted as plain links.
 	formSpans := reForm.FindAllString(body, 200)
 	for _, fhtml := range formSpans {
 		action := bu.String()
 		if m := reAction.FindStringSubmatch(fhtml); m != nil {
-			if u, err := bu.Parse(m[1]); err == nil {
+			if u, err := bu.Parse(html.UnescapeString(m[1])); err == nil {
 				action = u.String()
 			}
 		}
@@ -166,7 +246,7 @@ func extract(base sender.Target, basePath, body string) (links, forms []target) 
 				}
 			}
 			if vm := reValue.FindStringSubmatch(in[0]); vm != nil && vm[1] != "" {
-				v = vm[1]
+				v = html.UnescapeString(vm[1])
 			}
 			vals.Set(name, v)
 		}

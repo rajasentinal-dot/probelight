@@ -11,12 +11,14 @@ import (
 	"github.com/rajasentinal-dot/probelight/internal/httpmsg"
 	"github.com/rajasentinal-dot/probelight/internal/oast"
 	"github.com/rajasentinal-dot/probelight/internal/sender"
+	"github.com/rajasentinal-dot/probelight/internal/session"
 )
 
 // probe sends one request built from an insertion point.
 type prober struct {
 	ctx    context.Context
 	client *sender.Client
+	sess   *session.Session // nil when the scan is not signed in
 	target sender.Target
 	oast   *oast.Server
 	budget *int // requests left in the whole scan
@@ -36,8 +38,14 @@ func (p *prober) send(ins insertion, payload string) sent {
 	}
 	*p.budget--
 	req := ins.set(payload)
+	var res *sender.Result
+	var err error
+	if p.sess != nil {
+		res, req, err = p.sess.Send(p.ctx, p.target, req, &session.Probe{Kind: ins.Kind, Name: ins.Name, Payload: payload})
+	} else {
+		res, err = p.client.Send(p.ctx, p.target, req.Bytes(), false)
+	}
 	raw := req.Bytes()
-	res, err := p.client.Send(p.ctx, p.target, raw, false)
 	if err != nil {
 		return sent{req: raw, err: err}
 	}
