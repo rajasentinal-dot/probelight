@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,15 +42,21 @@ type Server struct {
 	SignIn    func() session.Config // with secrets
 	SetSignIn func(session.Config) error
 	Token     string // required in the X-Probelight-Token header or ?token=
+	Info      Info
 
+	// OpenBrowser starts a browser that already uses the proxy and trusts its
+	// certificates. It is nil when no suitable browser is installed.
+	OpenBrowser func(url string) error
+
+	attacks  attacks
 	repeater *Repeater
 	events   *events
 	mux      *http.ServeMux
 }
 
 func New(s *Server) *Server {
-	s.repeater = &Repeater{client: s.Client}
 	s.events = newEvents()
+	s.repeater = &Repeater{client: s.Client, store: s.Store, onFlow: func(f *store.Flow) { s.events.emit(ev("flow", f)) }}
 	s.Proxy.OnEvent = func(kind string, v any) { s.events.emit(ev(kind, v)) }
 	// Keep any flow handler the caller set (passive scanning) and add the UI
 	// event on top, rather than replacing it.
@@ -58,7 +65,7 @@ func New(s *Server) *Server {
 		if prevOnFlow != nil {
 			prevOnFlow(f, rq, rs)
 		}
-		s.events.emit(ev("flow", f.ID))
+		s.events.emit(ev("flow", f))
 	}
 	s.Engine.OnIssue = func(i *store.Issue) { s.events.emit(ev("issue", i.ID)) }
 	s.Engine.OnProgress = func(p scan.Progress) { s.events.emit(ev("scan", p)) }
@@ -92,6 +99,11 @@ func (s *Server) routes() {
 		}
 	}
 	m.HandleFunc("/api/events", s.handleEvents)
+	m.HandleFunc("/api/status", h(s.status))
+	m.HandleFunc("/api/ui", h(s.uiState))
+	m.HandleFunc("/api/browser", h(s.browser))
+	m.HandleFunc("/api/ca", s.ca)
+	m.HandleFunc("/api/intruder/result", h(s.intruderResult))
 	m.HandleFunc("/api/history", h(s.history))
 	m.HandleFunc("/api/flow/", h(s.flow))
 	m.HandleFunc("/api/note", h(s.note))
@@ -114,21 +126,29 @@ func (s *Server) routes() {
 	m.HandleFunc("/api/issues", h(s.issues))
 	m.HandleFunc("/api/issue/", h(s.issue))
 	m.HandleFunc("/api/oast", h(s.oastHandler))
+	m.HandleFunc("/api/oast/payload", h(s.oastPayload))
 	m.HandleFunc("/api/report", s.handleReport)
 	m.HandleFunc("/api/tools/curl", h(s.curl))
 	m.HandleFunc("/api/tools/csrf", h(s.csrf))
 
 	sub, _ := fs.Sub(uiFS, "ui")
-	fileServer := http.FileServer(http.FS(sub))
+	// Types are fixed here because Go asks the registry on Windows, where .js is
+	// sometimes text/plain and browsers then refuse to run it as a module.
+	types := map[string]string{".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			if _, err := fs.Stat(sub, strings.TrimPrefix(r.URL.Path, "/")); err == nil {
-				fileServer.ServeHTTP(w, r)
-				return
-			}
+		name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if name == "" {
+			name = "index.html"
 		}
-		b, _ := fs.ReadFile(sub, "index.html")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		b, err := fs.ReadFile(sub, name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", types[path.Ext(name)]+"; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' about:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		_, _ = w.Write(b)
 	})
 	s.mux = m
@@ -229,10 +249,31 @@ func body[T any](r *http.Request) (T, error) {
 // ---- history and flows ----
 
 func (s *Server) history(_ http.ResponseWriter, r *http.Request) (any, error) {
-	q := store.Query{Search: r.URL.Query().Get("q"), Source: r.URL.Query().Get("source"), Host: r.URL.Query().Get("host")}
-	q.Status, _ = strconv.Atoi(r.URL.Query().Get("status"))
-	q.Before, _ = strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
-	q.Limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
+	v := r.URL.Query()
+	list := func(k string) []string {
+		return strings.FieldsFunc(v.Get(k), func(r rune) bool { return r == ',' })
+	}
+	q := store.Query{Search: v.Get("q"), Sources: list("source"), Host: v.Get("host"), Method: v.Get("method"),
+		Types: list("type"), Noted: v.Get("noted") != "", Prefix: v.Get("prefix")}
+	for _, c := range list("status") {
+		n, err := strconv.Atoi(c)
+		if err != nil {
+			return nil, fmt.Errorf("bad status class %q", c)
+		}
+		q.Statuses = append(q.Statuses, n)
+	}
+	q.Before, _ = strconv.ParseInt(v.Get("before"), 10, 64)
+	q.Limit, _ = strconv.Atoi(v.Get("limit"))
+	if o := v.Get("origin"); o != "" {
+		t, _, err := sender.TargetFromURL(o)
+		if err != nil {
+			return nil, err
+		}
+		q.Target = &t
+	}
+	if v.Get("scope") != "" {
+		q.Keep = s.Scope().Contains
+	}
 	flows, err := s.Store.Flows(q)
 	if err != nil {
 		return nil, err
@@ -249,7 +290,9 @@ func (s *Server) flow(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, errCode(404, "no such request")
 	}
-	return map[string]any{"flow": f, "req": proxy.Latin1(f.Req), "resp": proxy.Latin1(f.Resp), "url": f.URL(), "target": f.Target}, nil
+	resp, dec := viewResponse(f.Resp)
+	return map[string]any{"flow": f, "req": proxy.Latin1(f.Req), "resp": resp, "decoded": dec, "url": f.URL(), "target": f.Target,
+		"inScope": s.Scope().Contains(f.Target, f.Path)}, nil
 }
 
 func (s *Server) note(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -315,8 +358,22 @@ func (s *Server) proxyConfig(_ http.ResponseWriter, r *http.Request) (any, error
 		if err := s.Proxy.SetConfig(in); err != nil {
 			return nil, err
 		}
+		// Interception is not restored at the next start: a browser that hangs
+		// because of a forgotten switch is a poor welcome.
+		saved := in
+		saved.Intercept, saved.InterceptResponse = false, false
+		if err := s.Store.Put("proxyConfig", saved); err != nil {
+			return nil, err
+		}
 	}
-	return map[string]any{"config": s.Proxy.Config()}, nil
+	c := s.Proxy.Config()
+	if c.Rules == nil {
+		c.Rules = []proxy.Rule{}
+	}
+	if c.Passthrough == nil {
+		c.Passthrough = []string{}
+	}
+	return map[string]any{"config": c}, nil
 }
 
 func (s *Server) held(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -357,7 +414,7 @@ func (s *Server) repeat(_ http.ResponseWriter, r *http.Request) (any, error) {
 	defer cancel()
 	res, resp := s.repeater.Send(ctx, in.Target, proxy.FromLatin1(in.Raw), in.FixLength)
 	if resp != nil {
-		res.Resp = proxy.Latin1(resp.Bytes())
+		res.Resp, res.Decoded = viewResponse(resp.Bytes())
 	}
 	return res, nil
 }
@@ -519,7 +576,8 @@ func (s *Server) issue(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, errCode(404, "no such issue")
 	}
-	return map[string]any{"issue": i, "req": proxy.Latin1(i.Req), "resp": proxy.Latin1(i.Resp)}, nil
+	resp, dec := viewResponse(i.Resp)
+	return map[string]any{"issue": i, "req": proxy.Latin1(i.Req), "resp": resp, "decoded": dec}, nil
 }
 
 func (s *Server) oastHandler(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -531,8 +589,23 @@ func (s *Server) oastHandler(_ http.ResponseWriter, r *http.Request) (any, error
 		if err := s.OAST.Start(in); err != nil {
 			return nil, err
 		}
+		if err := s.Store.Put("oast", in); err != nil {
+			return nil, err
+		}
 	}
 	return map[string]any{"config": s.OAST.Config(), "hits": s.OAST.Hits()}, nil
+}
+
+// oastPayload makes a unique address for a payload the tester places by hand.
+func (s *Server) oastPayload(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if r.Method != "POST" {
+		return nil, errCode(405, "use POST")
+	}
+	u, _ := s.OAST.NewURL("manual payload")
+	if u == "" {
+		return nil, errors.New("turn the out-of-band server on first")
+	}
+	return map[string]string{"url": u}, nil
 }
 
 // ---- intruder (streams results as they arrive) ----
@@ -552,6 +625,14 @@ func (s *Server) handleIntruder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "set a target host"})
 		return
 	}
+	where := "/"
+	if q, err := httpmsg.ParseRequest(proxy.FromLatin1(intruder.Unmarked(a.Template))); err == nil {
+		where = q.Path()
+	}
+	if !s.Scope().Contains(a.Target, where) {
+		writeJSON(w, 403, map[string]string{"error": a.Target.Origin() + where + " is not in scope: add it before starting an attack", "code": "scope"})
+		return
+	}
 	plan, err := intruder.Prepare(a)
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
@@ -559,11 +640,13 @@ func (s *Server) handleIntruder(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	enc := json.NewEncoder(w)
-	_ = enc.Encode(map[string]any{"total": plan.Total})
+	id := s.attacks.start()
+	_ = enc.Encode(map[string]any{"total": plan.Total, "attack": id})
 	fl.Flush()
 	ctx := r.Context()
 	var mu sync.Mutex
 	plan.Run(ctx, s.Client, proxy.FromLatin1, func(res *intruder.Result) {
+		s.attacks.keep(id, res)
 		mu.Lock()
 		defer mu.Unlock()
 		_ = enc.Encode(res)

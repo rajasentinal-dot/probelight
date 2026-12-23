@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -13,7 +14,12 @@ import (
 )
 
 // Repeater sends a single hand-edited request and returns the response.
-type Repeater struct{ client *sender.Client }
+// Each exchange is saved to the project, so nothing the tester sent is lost.
+type Repeater struct {
+	client *sender.Client
+	store  *store.Store
+	onFlow func(*store.Flow)
+}
 
 type RepeatResult struct {
 	Resp      string `json:"resp"` // latin-1
@@ -22,6 +28,8 @@ type RepeatResult struct {
 	Length    int    `json:"length"`
 	Error     string `json:"error"`
 	Truncated bool   `json:"truncated"`
+	Decoded   string `json:"decoded"` // content encoding that was undone for display
+	Flow      int64  `json:"flow"`    // id in the project's history
 }
 
 func (r *Repeater) Send(ctx context.Context, t sender.Target, raw []byte, fixLength bool) (*RepeatResult, *httpmsg.Response) {
@@ -31,11 +39,29 @@ func (r *Repeater) Send(ctx context.Context, t sender.Target, raw []byte, fixLen
 			raw = q.Bytes()
 		}
 	}
+	var flow *store.Flow
+	if q, err := httpmsg.ParseRequest(raw); err == nil {
+		flow = store.NewFlow("repeater", t, q)
+	} else { // deliberately malformed: keep the bytes
+		flow = &store.Flow{TS: time.Now().UnixMilli(), Source: "repeater", Method: "?", Target: t, Path: "/"}
+	}
+	flow.Req = raw
+	save := func() {
+		if err := r.store.AddFlow(flow); err != nil {
+			slog.Error("could not save a Repeater request to the project", "err", err)
+			return
+		}
+		r.onFlow(flow)
+	}
 	res, err := r.client.Send(ctx, t, raw, true)
 	if err != nil {
-		return &RepeatResult{Error: err.Error()}, nil
+		flow.Error = err.Error()
+		save()
+		return &RepeatResult{Error: err.Error(), Flow: flow.ID}, nil
 	}
-	return &RepeatResult{Status: res.Resp.Status, MS: res.Duration.Milliseconds(), Length: len(res.Resp.Body), Truncated: res.Resp.Truncated}, res.Resp
+	flow.SetResponse(res.Resp, res.Duration)
+	save()
+	return &RepeatResult{Flow: flow.ID, Status: res.Resp.Status, MS: res.Duration.Milliseconds(), Length: len(res.Resp.Body), Truncated: res.Resp.Truncated}, res.Resp
 }
 
 // events is a simple server-sent-events hub.
@@ -69,11 +95,3 @@ func (e *events) emit(s string) {
 	}
 	e.mu.Unlock()
 }
-
-// recentFlow keeps the newest flows for the live history stream.
-type recentFlow struct {
-	ID   int64  `json:"id"`
-	Flow *store.Flow
-}
-
-var _ = time.Now

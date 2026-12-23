@@ -6,9 +6,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -84,6 +86,15 @@ func create(dir, cp, kp string) error {
 	}
 	return os.WriteFile(cp, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
 }
+
+// SPKI is the base64 SHA-256 of the CA's public key, the form in which
+// Chromium's --ignore-certificate-errors-spki-list takes it.
+func (a *Authority) SPKI() string {
+	h := sha256.Sum256(a.cert.RawSubjectPublicKeyInfo)
+	return base64.StdEncoding.EncodeToString(h[:])
+}
+
+func (a *Authority) NotAfter() time.Time { return a.cert.NotAfter }
 
 func (a *Authority) DER() []byte { return a.cert.Raw }
 func (a *Authority) PEM() []byte {

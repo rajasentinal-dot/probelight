@@ -3,16 +3,15 @@
 Use a test account that you can afford to change: a signed-in scan submits forms
 as that user.
 
-1. Add the target to **Scope**.
-2. In **Scanner**, enter the target URL and open **Sign-in**.
-3. Pick how to sign in and press **Save and test sign-in**.
-4. Leave **Signed in** ticked and start the scan.
+1. Under **Scanner > Scan**, enter the address to scan.
+2. Under **Scanner > Sign-in**, pick how to sign in and press **Save and test**.
+3. Back under **Scan**, leave **Sign in first** ticked and start the scan.
 
 | Way to sign in | Use it for |
 |---|---|
 | **Login form** | An HTML form with a username and password. Hidden fields and anti-CSRF tokens are handled. |
 | **Login API** | A JSON or form-encoded endpoint. Put `{{username}}` and `{{password}}` in the body. A token in the reply is sent as `Authorization: Bearer`; cookies work too. |
-| **Session from my browser** | Single sign-on, one-time codes, or logins built with JavaScript. Paste the Cookie value or an Authorization header. The scan stops when this session ends, because it cannot be renewed. |
+| **Session copied from my browser** | Single sign-on, one-time codes, or logins built with JavaScript. Paste the Cookie value or an Authorization header. The scan stops when this session ends, because it cannot be renewed. |
 
 ## How a dropped session is handled
 
@@ -33,7 +32,7 @@ account is not locked.
 - Addresses and form values that sign out.
 - Requests that carry a password field, or look like closing the account.
 - The login request itself. To test the login form, run a scan without
-  **Signed in**.
+  **Sign in first**.
 - Requests seen to end the session, and anything on your own list.
 
 Skipped requests are listed under the scan progress.

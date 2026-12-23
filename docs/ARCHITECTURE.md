@@ -57,7 +57,13 @@ small JSON API plus a server-sent-events stream for live updates.
 - **oast** — out-of-band interaction server (HTTP + DNS) used to confirm blind
   command injection and SSRF.
 - **report** — HTML / Markdown / CSV / JSON renderers.
-- **api** — the local server, JSON endpoints, SSE, and Repeater.
+- **api** — the local server, JSON endpoints, SSE, and Repeater. `ui/js` is the
+  console, as plain ES modules without a build step: `core.js` (elements, API,
+  dialogs, navigation), `grid.js` (virtual table), `message.js` (HTTP viewer and
+  editor), `flows.js` (request lists and actions), and one file per tool.
+
+The Windows icon and version details are in `cmd/probelight/rsrc_windows_*.syso`,
+made with [go-winres](https://github.com/tc-hib/go-winres).
 
 ## Safety model
 

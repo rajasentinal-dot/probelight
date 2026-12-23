@@ -18,7 +18,26 @@ import (
 	"github.com/rajasentinal-dot/probelight/internal/tools"
 )
 
-const Marker = "§" // positions look like §default§
+const (
+	Marker = "§" // positions look like §default§
+
+	// SafeMarker is a private-use character that takes the place of Marker in a
+	// template that contains it. The byte A7, which is § in Latin-1, is part of
+	// many UTF-8 characters, so § is ambiguous in such a template.
+	SafeMarker = "\ue000"
+)
+
+func markerOf(template string) string {
+	if strings.Contains(template, SafeMarker) {
+		return SafeMarker
+	}
+	return Marker
+}
+
+// Unmarked is the template with its position markers removed.
+func Unmarked(template string) string {
+	return strings.ReplaceAll(template, markerOf(template), "")
+}
 
 type PayloadSet struct {
 	Kind    string   `json:"kind"` // list, numbers, chars, null
@@ -145,7 +164,7 @@ type Plan struct {
 
 func Prepare(a Attack) (*Plan, error) {
 	p := &Plan{a: a}
-	seg := strings.Split(a.Template, Marker)
+	seg := strings.Split(a.Template, markerOf(a.Template))
 	if len(seg)%2 == 0 {
 		return nil, errors.New("the position markers § are not paired")
 	}

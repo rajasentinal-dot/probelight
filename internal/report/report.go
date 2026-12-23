@@ -14,7 +14,15 @@ import (
 	"github.com/rajasentinal-dot/probelight/internal/store"
 )
 
-func Build(issues []*store.Issue, format string) (body []byte, contentType, filename string, err error) {
+// Build renders the issues that are still open. Findings the tester marked as
+// false positives or fixed are left out.
+func Build(all []*store.Issue, format string) (body []byte, contentType, filename string, err error) {
+	issues := []*store.Issue{}
+	for _, i := range all {
+		if i.Status == "open" {
+			issues = append(issues, i)
+		}
+	}
 	stamp := time.Now().Format("20060102-150405")
 	switch format {
 	case "", "html":
