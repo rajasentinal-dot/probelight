@@ -48,13 +48,22 @@ small JSON API plus a server-sent-events stream for live updates.
 - **scan** — insertion-point discovery (query, body, JSON, cookie, header),
   passive checks, evidence-based active checks, the crawler, and the scan
   engine that ties them together under a request budget and scope.
+- **session** — signs a scan in, applies cookies and tokens to each request,
+  verifies the session against a check page, and renews it. Each sign-in starts
+  a new generation; the scanner repeats work that spans two generations.
 - **intruder** — payload-set expansion and the four attack modes, streamed.
 - **tools** — Decoder transforms, the Myers diff behind Comparer, the entropy
   estimator behind Sequencer, and curl / CSRF-PoC generators.
 - **oast** — out-of-band interaction server (HTTP + DNS) used to confirm blind
   command injection and SSRF.
 - **report** — HTML / Markdown / CSV / JSON renderers.
-- **api** — the local server, JSON endpoints, SSE, and Repeater.
+- **api** — the local server, JSON endpoints, SSE, and Repeater. `ui/js` is the
+  console, as plain ES modules without a build step: `core.js` (elements, API,
+  dialogs, navigation), `grid.js` (virtual table), `message.js` (HTTP viewer and
+  editor), `flows.js` (request lists and actions), and one file per tool.
+
+The Windows icon and version details are in `cmd/probelight/rsrc_windows_*.syso`,
+made with [go-winres](https://github.com/tc-hib/go-winres).
 
 ## Safety model
 
@@ -62,4 +71,7 @@ small JSON API plus a server-sent-events stream for live updates.
   requests are refused (anti-DNS-rebinding / anti-CSRF).
 - Active scanning and Intruder target checks require the target to be in the
   user-defined **Scope**. An empty scope means no active testing.
+- Credentials go only to the login address the tester entered and to hosts in
+  scope. They are held in memory, not in the project file. Recorded requests in
+  the project file do contain session cookies, so treat it as confidential.
 - Active checks are capped by a per-scan request budget and per-flow slices.

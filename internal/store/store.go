@@ -2,7 +2,9 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 
 	"github.com/rajasentinal-dot/probelight/internal/httpmsg"
 	"github.com/rajasentinal-dot/probelight/internal/sender"
@@ -78,6 +80,8 @@ type Flow struct {
 	Error  string `json:"error"`
 	Req    []byte `json:"-"`
 	Resp   []byte `json:"-"`
+
+	Background bool `json:"-"` // the browser's own traffic, which is not saved
 }
 
 func (f *Flow) URL() string {
@@ -131,6 +135,58 @@ type Query struct {
 	Status int // 2 means 2xx
 	Before int64
 	Limit  int
+
+	Sources  []string // any of these; empty means all
+	Statuses []int    // any of these classes; 0 stands for "no response"
+	Method   string
+	Types    []string // any of the TypeOf classes
+	Noted    bool
+	Target   *sender.Target                   // exact origin
+	Prefix   string                           // path prefix
+	Keep     func(sender.Target, string) bool // extra filter on target and path, for example the scope
+}
+
+// typeSQL classifies responses the way testers filter them.
+const typeSQL = `CASE
+ WHEN mime LIKE '%html%' THEN 'html'
+ WHEN mime LIKE '%json%' OR mime LIKE '%xml%' AND mime NOT LIKE '%svg%' THEN 'data'
+ WHEN mime LIKE '%javascript%' OR mime LIKE '%ecmascript%' THEN 'script'
+ WHEN mime LIKE 'text/css%' THEN 'css'
+ WHEN mime LIKE 'image/%' THEN 'image'
+ WHEN mime LIKE 'font/%' OR mime LIKE '%font%' OR mime LIKE 'audio/%' OR mime LIKE 'video/%' THEN 'media'
+ ELSE 'other' END`
+
+// marks returns "?,?,?" for n values.
+func marks(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
+
+func anys[T any](v []T) []any {
+	out := make([]any, len(v))
+	for i := range v {
+		out[i] = v[i]
+	}
+	return out
+}
+
+func init() {
+	// pl_has(message, text) searches a stored message case-insensitively, after
+	// undoing gzip and similar encodings in a response body.
+	sqlite.MustRegisterDeterministicScalarFunction("pl_has", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		msg, _ := args[0].([]byte)
+		want, _ := args[1].(string)
+		return messageHas(msg, []byte(want)), nil
+	})
+}
+
+func messageHas(msg, lowerWant []byte) bool {
+	if bytes.Contains(bytes.ToLower(msg), lowerWant) {
+		return true
+	}
+	head, _ := httpmsg.SplitHead(msg)
+	if !bytes.HasPrefix(msg, []byte("HTTP/")) || !bytes.Contains(bytes.ToLower(head), []byte("content-encoding:")) {
+		return false
+	}
+	r, err := httpmsg.ParseResponse(msg)
+	return err == nil && bytes.Contains(bytes.ToLower(r.Decoded()), lowerWant)
 }
 
 func like(s string) string {
@@ -141,8 +197,8 @@ func (s *Store) Flows(q Query) ([]*Flow, error) {
 	w, a := []string{"1=1"}, []any{}
 	add := func(c string, v ...any) { w = append(w, c); a = append(a, v...) }
 	if q.Search != "" {
-		// instr on blobs compares bytes, so the search is case-sensitive in bodies.
-		add(`(host||path||'?'||query LIKE ? ESCAPE '\' OR note LIKE ? ESCAPE '\' OR instr(req,?)>0 OR instr(resp,?)>0)`, like(q.Search), like(q.Search), []byte(q.Search), []byte(q.Search))
+		want := strings.ToLower(q.Search)
+		add(`(host||path||'?'||query LIKE ? ESCAPE '\' OR note LIKE ? ESCAPE '\' OR pl_has(req,?) OR pl_has(resp,?))`, like(q.Search), like(q.Search), want, want)
 	}
 	if q.Source != "" {
 		add("source=?", q.Source)
@@ -156,23 +212,52 @@ func (s *Store) Flows(q Query) ([]*Flow, error) {
 	if q.Before > 0 {
 		add("id<?", q.Before)
 	}
+	if len(q.Sources) > 0 {
+		add("source IN("+marks(len(q.Sources))+")", anys(q.Sources)...)
+	}
+	if len(q.Statuses) > 0 {
+		add("status/100 IN("+marks(len(q.Statuses))+")", anys(q.Statuses)...)
+	}
+	if len(q.Types) > 0 {
+		add(typeSQL+" IN("+marks(len(q.Types))+")", anys(q.Types)...)
+	}
+	if q.Method != "" {
+		add("method=?", q.Method)
+	}
+	if q.Noted {
+		add("note<>''")
+	}
+	if q.Target != nil {
+		add("host=? AND port=? AND tls=?", q.Target.Host, q.Target.Port, q.Target.TLS)
+	}
+	if q.Prefix != "" {
+		add("substr(path,1,length(?))=?", q.Prefix, q.Prefix)
+	}
 	if q.Limit <= 0 || q.Limit > 2000 {
 		q.Limit = 500
 	}
-	rows, err := s.db.Query("SELECT "+flowCols+" FROM flows WHERE "+strings.Join(w, " AND ")+" ORDER BY id DESC LIMIT ?", append(a, q.Limit)...)
+	rows, err := s.db.Query("SELECT "+flowCols+" FROM flows WHERE "+strings.Join(w, " AND ")+" ORDER BY id DESC", a...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []*Flow{}
-	for rows.Next() {
+	for len(out) < q.Limit && rows.Next() {
 		f, err := scanFlow(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, f)
+		if q.Keep == nil || q.Keep(f.Target, f.Path) {
+			out = append(out, f)
+		}
 	}
 	return out, rows.Err()
+}
+
+// Counts returns the number of saved requests and WebSocket messages.
+func (s *Store) Counts() (flows, ws int64, err error) {
+	err = s.db.QueryRow("SELECT (SELECT count(*) FROM flows),(SELECT count(*) FROM ws)").Scan(&flows, &ws)
+	return
 }
 
 type SiteEntry struct {
@@ -186,7 +271,7 @@ type SiteEntry struct {
 }
 
 func (s *Store) SiteMap() ([]SiteEntry, error) {
-	rows, err := s.db.Query(`SELECT host,port,tls,path,group_concat(DISTINCT method),count(*),max(id),status FROM flows WHERE source IN('proxy','crawler','import') GROUP BY host,port,tls,path ORDER BY host,port,path LIMIT 20000`)
+	rows, err := s.db.Query(`SELECT host,port,tls,path,group_concat(DISTINCT method),count(*),max(id),status FROM flows WHERE source IN('proxy','crawler','signed-in','import') GROUP BY host,port,tls,path ORDER BY host,port,path LIMIT 20000`)
 	if err != nil {
 		return nil, err
 	}
@@ -205,8 +290,10 @@ func (s *Store) SiteMap() ([]SiteEntry, error) {
 }
 
 // ScanSeeds returns the ids of captured requests under origin and path prefix.
-func (s *Store) ScanSeeds(t sender.Target, prefix string) ([]int64, error) {
-	rows, err := s.db.Query(`SELECT max(id) FROM flows WHERE host=? AND port=? AND tls=? AND source IN('proxy','crawler','import') AND substr(path,1,length(?))=? GROUP BY method,path,query,req ORDER BY 1`, t.Host, t.Port, t.TLS, prefix, prefix)
+// Pages found by a signed-in crawl carry that session's cookies, so they are
+// only seeds for another signed-in scan.
+func (s *Store) ScanSeeds(t sender.Target, prefix string, signedIn bool) ([]int64, error) {
+	rows, err := s.db.Query(`SELECT max(id) FROM flows WHERE host=? AND port=? AND tls=? AND (source IN('proxy','crawler','import') OR ? AND source='signed-in') AND substr(path,1,length(?))=? GROUP BY method,path,query,req ORDER BY 1`, t.Host, t.Port, t.TLS, signedIn, prefix, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -411,6 +498,16 @@ func (s Scope) Contains(t sender.Target, path string) bool {
 		}
 	}
 	return in
+}
+
+// Includes reports whether any rule puts something in scope.
+func (s Scope) Includes() bool {
+	for _, r := range s {
+		if !r.Exclude {
+			return true
+		}
+	}
+	return false
 }
 
 func (s Scope) Validate() error {

@@ -77,7 +77,7 @@ func Passive(f *store.Flow, req *httpmsg.Request, resp *httpmsg.Response) []Find
 			if session {
 				sev = "low"
 			}
-			add(Finding{Type: "cookie-flags", Name: "Cookie set without " + strings.Join(miss, ", "), Severity: sev, Confidence: "certain", Param: name, Evidence: clip(sc, 200), CWE: 614,
+			add(Finding{Type: "cookie-flags", Name: "Cookie set without " + strings.Join(miss, ", "), Severity: sev, Confidence: "certain", Param: name, Evidence: clip(maskCookie(sc), 200), CWE: 614,
 				Detail: fmt.Sprintf("The cookie %q is missing the %s attribute(s).", name, strings.Join(miss, ", ")),
 				Remedy: "Set HttpOnly on session cookies, Secure on all cookies over HTTPS, and an explicit SameSite value."})
 		}
@@ -165,6 +165,21 @@ func hasToken(h, tok string) bool {
 		}
 	}
 	return false
+}
+
+// maskCookie hides the value of a Set-Cookie header: evidence goes into
+// reports, and the value may be a live session.
+func maskCookie(sc string) string {
+	pair, attrs, more := strings.Cut(sc, ";")
+	name, val, ok := strings.Cut(pair, "=")
+	if !ok || val == "" {
+		return sc
+	}
+	out := name + "=" + mask(val)
+	if more {
+		out += ";" + attrs
+	}
+	return out
 }
 
 func mask(s string) string {

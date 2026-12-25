@@ -44,7 +44,8 @@ type Config struct {
 	InterceptResponse bool     `json:"interceptResponse"`
 	ScopeOnly         bool     `json:"scopeOnly"` // intercept in-scope messages only
 	Rules             []Rule   `json:"rules"`
-	Passthrough       []string `json:"passthrough"` // hosts tunnelled without decryption
+	Passthrough       []string `json:"passthrough"`    // hosts tunnelled without decryption
+	KeepBackground    bool     `json:"keepBackground"` // record what the browser sends for itself
 }
 
 // Held is a message waiting for the tester.
@@ -441,8 +442,13 @@ func (p *Proxy) exchange(c net.Conn, br *bufio.Reader, t sender.Target, req *htt
 	req.Headers.Del("Proxy-Connection")
 	req.Headers.Del("Proxy-Authorization")
 	keep := !strings.EqualFold(req.Headers.Get("Connection"), "close") && req.Proto != "HTTP/1.0"
-	req, edited := rewriteRequest(cfg, req)
 	inScope := p.Scope().Contains(t, req.Path())
+	background := !cfg.KeepBackground && !inScope && browserBackground(t, req)
+	if background {
+		cfg = Config{} // pass it on as it is: no interception and no rules
+	}
+	req, edited := rewriteRequest(cfg, req)
+	inScope = inScope || p.Scope().Contains(t, req.Path())
 	holdable := !cfg.ScopeOnly || inScope
 	url := t.Origin() + req.Target
 	if cfg.Intercept && holdable {
@@ -461,7 +467,7 @@ func (p *Proxy) exchange(c net.Conn, br *bufio.Reader, t sender.Target, req *htt
 		}
 	}
 	flow := store.NewFlow("proxy", t, req)
-	flow.Edited = edited
+	flow.Edited, flow.Background = edited, background
 	fail := func(err error) bool {
 		flow.Error = err.Error()
 		p.save(flow, req, nil)
@@ -505,6 +511,9 @@ func (p *Proxy) exchange(c net.Conn, br *bufio.Reader, t sender.Target, req *htt
 }
 
 func (p *Proxy) save(f *store.Flow, rq *httpmsg.Request, rs *httpmsg.Response) {
+	if f.Background {
+		return
+	}
 	if err := p.Store.AddFlow(f); err != nil {
 		slog.Error("could not save a request to the project", "err", err)
 		return

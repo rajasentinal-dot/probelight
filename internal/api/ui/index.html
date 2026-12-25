@@ -1,23 +1,26 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Probelight</title>
+<link rel="icon" href="icon.svg">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<div class="app">
-  <nav id="nav">
-    <div class="brand">Probelight<small>web security testing</small></div>
-    <div id="navbtns"></div>
-    <div class="status">
-      <div><span class="dot" id="livedot"></span><span id="livetxt">connecting…</span></div>
-      <div id="scopetxt" style="margin-top:.4rem"></div>
-    </div>
+<div class="app" id="app">
+  <nav id="nav" aria-label="Tools">
+    <div class="brand"><img src="icon.svg" alt="" width="22" height="22"><span>Probelight</span></div>
+    <div id="navitems"></div>
+    <button id="collapse" class="navitem" type="button"></button>
   </nav>
-  <main id="main"></main>
+  <div class="work">
+    <header id="top"></header>
+    <main id="main"></main>
+  </div>
+  <footer id="status" aria-label="Status"></footer>
 </div>
-<script src="app.js"></script>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script type="module" src="js/main.js"></script>
 </body>
 </html>
