@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // chromium is an installed Chromium-family browser.
@@ -51,6 +52,14 @@ func findChromium() *chromium {
 	return nil
 }
 
+// quietFeatures are parts of Chromium that call their vendor without being asked
+// to. The proxy leaves out what still gets through.
+var quietFeatures = []string{
+	"OptimizationHints", "OptimizationHintsFetching", "OptimizationGuideModelDownloading", "OptimizationTargetPrediction",
+	"OptimizationGuideOnDeviceModel", "AutofillServerCommunication", "InterestFeedContentSuggestions",
+	"CertificateTransparencyComponentUpdater", "MediaRouter", "DialMediaRouteProvider", "Translate",
+}
+
 // testBrowserArgs start a browser with its own profile that sends everything,
 // including loopback addresses, through the proxy. It accepts certificates from
 // this installation's CA by its key, so nothing is added to the system's trust
@@ -67,6 +76,8 @@ func testBrowserArgs(profile, proxyAddr, spki, open string) []string {
 		"--ignore-certificate-errors-spki-list=" + spki,
 		"--no-first-run", "--no-default-browser-check", "--disable-quic", "--disable-sync",
 		"--disable-background-networking", "--disable-component-update", "--disable-domain-reliability",
+		"--disable-default-apps", "--disable-client-side-phishing-detection",
+		"--disable-features=" + strings.Join(quietFeatures, ","),
 		"--test-type", // hides the banner about the certificate flag
 		"--new-window", open,
 	}

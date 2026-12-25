@@ -12,11 +12,13 @@ explains the method and records the measured scorecard.
   is reported only if the raw break-out markup appears verbatim in the response.
   Reflection into JSON or non-HTML content types is not reported as XSS.
 - **SQL injection** — three independent signals: a database error string that
-  appears for an injected quote but not at baseline; a boolean pair where a TRUE
-  condition keeps the page similar to baseline while a FALSE condition clearly
-  differs (and the pair is re-tested to reject noise); or a time-based pair
+  appears for an injected quote but not at baseline; boolean pairs where a TRUE
+  condition keeps the page and a FALSE one changes it; or a time-based pair
   where a delay payload is slow, its zero-delay twin is fast, and the slow
-  result repeats.
+  result repeats. Quoted and, for numeric values, unquoted contexts are tried.
+  The two conditions of a pair contain the same characters (`62-21=41` and
+  `21-62=41`), and at least three pairs in changing order must agree, so pages
+  that echo the value, search for it, or vary by themselves are not reported.
 - **OS command injection** — an out-of-band callback to Probelight's own OAST
   server (certain), or a confirmed timing pair (firm).
 - **Path traversal** — a traversal payload must return the contents of a known

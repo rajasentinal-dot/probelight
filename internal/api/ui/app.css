@@ -136,7 +136,7 @@ fieldset .check{display:grid;grid-template-columns:14px 1fr;gap:1px 9px;white-sp
 .code{margin:0;font:12px/18px var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all;tab-size:4;color:var(--ink)}
 .mbody>.code,.edwrap{padding:8px 0;counter-reset:l} .ln{counter-increment:l;position:relative;padding:0 12px 0 52px;min-height:18px}
 .ln:before{content:counter(l);position:absolute;left:0;width:40px;text-align:right;color:var(--faint);opacity:.75;user-select:none;-webkit-user-select:none}
-.edwrap{display:grid;min-height:100%} .edwrap>*{grid-area:1/1;min-width:0}
+.edwrap{display:grid;min-height:100%} .edwrap>*{grid-area:1/1;min-width:0} .edwrap>pre{pointer-events:none} .edwrap>textarea{position:relative}
 textarea.code{padding:0 12px 0 52px;border:0;border-radius:0;background:none;color:transparent;caret-color:var(--ink);resize:none;overflow:hidden;box-shadow:none!important;height:100%} textarea.code::selection{background:color-mix(in srgb,var(--accent) 35%,transparent)}
 .plain .edwrap{height:100%} .plain textarea.code{color:var(--ink);overflow:auto}
 ::highlight(find-request),::highlight(find-response),::highlight(find-message){background:#f7d046;color:#111}

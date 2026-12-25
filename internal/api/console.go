@@ -27,7 +27,7 @@ func (s *Server) status(_ http.ResponseWriter, _ *http.Request) (any, error) {
 		return nil, err
 	}
 	c := s.Proxy.Config()
-	return map[string]any{"info": s.Info, "os": runtime.GOOS, "flows": flows, "ws": ws,
+	return map[string]any{"info": s.Info, "os": runtime.GOOS, "flows": flows, "ws": ws, "scanned": s.Engine.Scanned(),
 		"intercept": c.Intercept || c.InterceptResponse, "caExpires": s.Proxy.CA.NotAfter().UnixMilli()}, nil
 }
 

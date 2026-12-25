@@ -18,6 +18,14 @@
 - Repeater requests are saved to the project.
 - A busy default port no longer stops the program from starting.
 - LICENSE holds the full Apache-2.0 text.
+- SQL injection is found in numeric values (`id = 1` without quotes), by true and
+  false conditions and by delays, also when the page repeats the value or is
+  long. A finding needs several pairs of conditions, made of the same
+  characters, to agree. SQLite and SQL Server are covered better.
+- What the browser sends to its maker (updates, models, suggestions) is passed on
+  but no longer saved, held or reported, unless its host is in scope. A setting
+  turns this off.
+- Once a scope is set, passive findings are kept to the hosts in it.
 - Signed-in scanning: login form, login API (cookie or bearer token), or a
   session supplied by the tester, with a "Save and test sign-in" button.
 - A dropped session is noticed, renewed, and the interrupted checks are run

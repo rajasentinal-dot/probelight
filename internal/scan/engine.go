@@ -3,6 +3,7 @@ package scan
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -78,6 +79,12 @@ func NewEngine(c *sender.Client, s *store.Store, o *oast.Server) *Engine {
 func (e *Engine) Progress() Progress { e.mu.Lock(); defer e.mu.Unlock(); return e.progress }
 func (e *Engine) Running() bool      { e.mu.Lock(); defer e.mu.Unlock(); return e.progress.Running }
 
+// Scanned reports whether a scan was ever started in this project.
+func (e *Engine) Scanned() bool {
+	var v bool
+	return e.Store.Load("scanned", &v) == nil && v
+}
+
 func (e *Engine) Stop() {
 	e.mu.Lock()
 	c := e.cancel
@@ -95,8 +102,12 @@ func (e *Engine) setProgress(f func(*Progress)) {
 	e.OnProgress(p)
 }
 
-// Record is called for proxy traffic so passive checks run while browsing.
+// Record is called for proxy traffic so passive checks run while browsing. Once
+// the tester has set a scope, other hosts are not theirs to report on.
 func (e *Engine) Record(f *store.Flow, req *httpmsg.Request, resp *httpmsg.Response) {
+	if s := e.Scope(); s.Includes() && !s.Contains(f.Target, req.Path()) {
+		return
+	}
 	for _, fn := range Passive(f, req, resp) {
 		e.report(f.Target, req, fn)
 	}
@@ -142,6 +153,9 @@ func (e *Engine) Start(t sender.Target, prefix string, opt Options) error {
 	e.cancel = cancel
 	e.progress = Progress{Running: true, StartedAt: time.Now().UnixMilli(), Phase: "crawl"}
 	e.mu.Unlock()
+	if err := e.Store.Put("scanned", true); err != nil {
+		slog.Warn("could not note that a scan ran", "err", err)
+	}
 	go e.run(ctx, t, prefix, opt, scope, sess)
 	return nil
 }

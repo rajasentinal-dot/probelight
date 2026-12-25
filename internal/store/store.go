@@ -80,6 +80,8 @@ type Flow struct {
 	Error  string `json:"error"`
 	Req    []byte `json:"-"`
 	Resp   []byte `json:"-"`
+
+	Background bool `json:"-"` // the browser's own traffic, which is not saved
 }
 
 func (f *Flow) URL() string {
@@ -496,6 +498,16 @@ func (s Scope) Contains(t sender.Target, path string) bool {
 		}
 	}
 	return in
+}
+
+// Includes reports whether any rule puts something in scope.
+func (s Scope) Includes() bool {
+	for _, r := range s {
+		if !r.Exclude {
+			return true
+		}
+	}
+	return false
 }
 
 func (s Scope) Validate() error {

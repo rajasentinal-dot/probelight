@@ -3,7 +3,9 @@ package scan
 import (
 	"context"
 	"fmt"
+	"html"
 	"math/rand/v2"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -143,9 +145,33 @@ func inScript(before, after string) bool {
 	return o >= 0 && !strings.Contains(strings.ToLower(before[o:]), "</script")
 }
 
-// ---- SQL injection: boolean pair + error signature + time-based fallback ----
+// ---- SQL injection: error signature, boolean pairs, time-based fallback ----
 
-var sqlErrors = regexp.MustCompile(`(?i)SQL syntax.{0,40}MySQL|valid MySQL result|mysql_fetch|ORA-\d{5}|PLS-\d{5}|PostgreSQL.{0,20}ERROR|pg_query\(\)|SQLite3?::|sqlite_|SQLSTATE\[|Microsoft OLE DB|ODBC SQL Server|Unclosed quotation mark|System\.Data\.SqlClient|org\.hibernate|near "[^"]*": syntax error`)
+var sqlErrors = regexp.MustCompile(`(?i)SQL syntax.{0,40}MySQL|valid MySQL result|mysql_fetch|ORA-\d{5}|PLS-\d{5}|PostgreSQL.{0,20}ERROR|pg_query\(\)|SQLite3?::|sqlite_|sqlite3\.OperationalError|SQLSTATE\[|Microsoft OLE DB|ODBC SQL Server|Unclosed quotation mark|System\.Data\.SqlClient|org\.hibernate|near "[^"]*": syntax error|unrecognized token: "`)
+
+// sqlError finds a database error in a page, also when the page encodes it.
+func sqlError(body string) string { return sqlErrors.FindString(html.UnescapeString(body)) }
+
+var numeric = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
+
+// sqlContext is a place in a query that a value can stand in. pre leaves the
+// value, and post makes the rest of the query valid again.
+type sqlContext struct{ name, pre, post string }
+
+func sqlContexts(value string) []sqlContext {
+	out := []sqlContext{{"single-quoted", "' AND ", " AND 'a'='a"}, {"double-quoted", `" AND `, ` AND "a"="a`}}
+	if numeric.MatchString(value) {
+		out = append([]sqlContext{{"numeric", " AND ", ""}, {"numeric, in brackets", ") AND ", " AND (1=1"}}, out...)
+	}
+	return out
+}
+
+// sqlPair makes a true and a false condition from the same characters. Whatever
+// treats the value as text, such as a search, sees the same words in both.
+func sqlPair() (yes, no string) {
+	a, b := 50+rand.IntN(40), 10+rand.IntN(30)
+	return fmt.Sprintf("%d-%d=%d", a, b, a-b), fmt.Sprintf("%d-%d=%d", b, a, a-b)
+}
 
 func checkSQLi(p *prober, ins insertion, base sent) []Finding {
 	if base.err != nil {
@@ -153,61 +179,120 @@ func checkSQLi(p *prober, ins insertion, base sent) []Finding {
 	}
 	// Error-based: a bare quote that provokes a database error string.
 	if q := p.send(ins, ins.Value+"'"); q.err == nil {
-		if m := sqlErrors.FindString(q.body); m != "" && !sqlErrors.MatchString(base.body) {
+		if m := sqlError(q.body); m != "" && sqlError(base.body) == "" {
 			return []Finding{sqlFinding(ins, "an injected single quote produced a database error message", m, "firm", q)}
 		}
 	}
-	// Boolean-based: a true condition should resemble the baseline, a false one
-	// should differ, and both differ from the broken-quote response.
-	for _, suf := range []string{"", "'", "\")", "')"} {
-		base2 := p.send(ins, ins.Value+suf+ sqlTrue())
-		if base2.err != nil {
-			continue
-		}
-		fls := p.send(ins, ins.Value+suf+sqlFalse())
-		if fls.err != nil {
-			continue
-		}
-		st := similar(base.body, base2.body)
-		sf := similar(base.body, fls.body)
-		stf := similar(base2.body, fls.body)
-		// True ~ baseline, False clearly different from both: strong signal.
-		if st > 0.97 && stf < 0.95 && sf < stf+0.001 {
-			// Verify it is the logic, not the suffix, by repeating the pair.
-			v1 := p.send(ins, ins.Value+suf+sqlTrue())
-			v2 := p.send(ins, ins.Value+suf+sqlFalse())
-			if v1.err == nil && v2.err == nil && similar(base.body, v1.body) > 0.97 && similar(v1.body, v2.body) < 0.95 {
-				return []Finding{sqlFinding(ins, "the page changed consistently for a TRUE versus a FALSE boolean condition", "AND "+sqlTrue()+" vs "+sqlFalse(), "firm", v2)}
-			}
+	// Boolean-based: a true condition keeps the page, a false one changes it.
+	for _, c := range sqlContexts(ins.Value) {
+		if f := booleanSQLi(p, ins, base, c); f != nil {
+			return []Finding{*f}
 		}
 	}
 	// Time-based: only when nothing above fired, and confirmed by repetition.
 	return timingSQLi(p, ins, base)
 }
 
-func sqlTrue() string  { return "' AND '" + "a" + "'='" + "a" }
-func sqlFalse() string { return "' AND '" + "a" + "'='" + "b" }
-func rnd() string      { return fmt.Sprintf("%d", 1000+rand.IntN(9000)) }
+// booleanSQLi compares the page for true and false conditions. One pair raises
+// the suspicion. More pairs, sent in changing order, must then all agree, which
+// rules out pages that vary by themselves, at random or in turn.
+func booleanSQLi(p *prober, ins insertion, base sent, c sqlContext) *Finding {
+	want := page(base, "", "")
+	var last sent
+	var ev string
+	ask := func(cond string) (string, bool) {
+		pl := ins.Value + c.pre + cond + c.post
+		r := p.send(ins, pl)
+		if r.err != nil {
+			return "", false
+		}
+		last = r
+		return page(r, pl, ins.Value), true
+	}
+	exact := false
+	try := func(falseFirst bool) (ok bool) {
+		yes, no := sqlPair()
+		ev = c.pre + yes + c.post + " vs " + c.pre + no + c.post
+		first, second := yes, no
+		if falseFirst {
+			first, second = no, yes
+		}
+		t, ok1 := ask(first)
+		if !ok1 {
+			return false
+		}
+		f, ok2 := ask(second)
+		if !ok2 {
+			return false
+		}
+		if falseFirst {
+			t, f = f, t
+		}
+		if similar(want, t) > 0.97 && similar(t, f) < 0.95 && similar(want, f) < 0.95 {
+			return true
+		}
+		// On a long page one missing row is a small change. It counts when the
+		// page is otherwise the same to the byte.
+		if t == want && f != want {
+			exact = true
+			return true
+		}
+		return false
+	}
+	if !try(false) || !try(true) || !try(false) {
+		return nil
+	}
+	if exact { // weaker, so ask for more
+		for _, falseFirst := range []bool{true, true, false, true} {
+			if !try(falseFirst) {
+				return nil
+			}
+		}
+	}
+	f := sqlFinding(ins, "the page changed consistently for a TRUE versus a FALSE condition ("+c.name+" value)", strings.TrimSpace(ev), "firm", last)
+	return &f
+}
+
+// page is a response reduced to what the checks compare: the status and the
+// body, with the payload put back to the original value where it is repeated.
+func page(r sent, payload, value string) string {
+	b := r.body
+	if payload != "" {
+		for _, enc := range []func(string) string{func(s string) string { return s }, html.EscapeString, url.QueryEscape, url.PathEscape} {
+			b = strings.ReplaceAll(b, enc(payload), enc(value))
+		}
+	}
+	status := 0
+	if r.resp != nil {
+		status = r.resp.Status
+	}
+	return fmt.Sprintf("%d\n%s", status, b)
+}
+
+// sqlDelay is the delay in seconds that the time-based check asks for.
+var sqlDelay = 3
 
 func timingSQLi(p *prober, ins insertion, base sent) []Finding {
-	const delay = 3
-	payloads := []string{
-		fmt.Sprintf("1' AND (SELECT 1 FROM (SELECT SLEEP(%d))x)-- -", delay),
-		fmt.Sprintf("1' RLIKE SLEEP(%d)-- -", delay),
-		fmt.Sprintf("1'; SELECT pg_sleep(%d)-- -", delay),
-		fmt.Sprintf("1' AND %d=(SELECT %d FROM PG_SLEEP(%d))-- -", delay, delay, delay),
+	starts := []string{"1'"}
+	if numeric.MatchString(ins.Value) {
+		starts = []string{ins.Value, "1'"}
 	}
-	for _, pl := range payloads {
-		slow := p.send(ins, pl)
-		if slow.err != nil || slow.ms < int64(delay*1000-200) {
-			continue
-		}
-		// Confirm: the matching zero-delay payload must be fast, and a second
-		// slow send must be slow again. This rejects a merely slow endpoint.
-		fast := p.send(ins, strings.ReplaceAll(pl, fmt.Sprintf("%d", delay), "0"))
-		slow2 := p.send(ins, pl)
-		if fast.err == nil && slow2.err == nil && fast.ms < int64(delay*1000)/2 && slow2.ms >= int64(delay*1000-200) {
-			return []Finding{sqlFinding(ins, fmt.Sprintf("a time-based payload delayed the response by ~%ds while its zero-delay twin returned promptly", delay), clip(pl, 80), "firm", slow2)}
+	for _, v := range starts {
+		for _, tpl := range []string{
+			" AND (SELECT 1 FROM (SELECT SLEEP(%d))x)-- -",
+			" RLIKE SLEEP(%d)-- -",
+			"; SELECT pg_sleep(%d)-- -",
+			" AND 3=(SELECT 3 FROM PG_SLEEP(%d))-- -",
+			"; WAITFOR DELAY '0:0:%d'-- -",
+		} {
+			pl := func(d int) string { return v + fmt.Sprintf(tpl, d) }
+			// The matching zero-delay payload must be fast, and a second slow
+			// send must be slow again. This rejects a merely slow endpoint.
+			if f := confirmTiming(p, ins, pl, sqlDelay); f != nil {
+				out := sqlFinding(ins, fmt.Sprintf("a time-based payload delayed the response by ~%ds while its zero-delay twin returned promptly", sqlDelay), clip(pl(sqlDelay), 80), "firm", sent{})
+				out.Req, out.Resp = f.Req, f.Resp
+				return []Finding{out}
+			}
 		}
 	}
 	return nil

@@ -3,7 +3,7 @@ import { grid } from "./grid.js";
 import { flowList, flowMenu, act } from "./flows.js";
 import { messageView } from "./message.js";
 
-export let cfg = { intercept: false, interceptResponse: false, scopeOnly: false, rules: [], passthrough: [] };
+export let cfg = { intercept: false, interceptResponse: false, scopeOnly: false, keepBackground: false, rules: [], passthrough: [] };
 const watch = [];
 export const onConfig = f => { watch.push(f); f(cfg); };
 export async function loadConfig() { cfg = (await api("/proxy/config")).config; watch.forEach(f => f(cfg)); }

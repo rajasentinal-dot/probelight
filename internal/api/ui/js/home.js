@@ -1,5 +1,5 @@
 // Dashboard and settings.
-import { h, fill, api, on, register, btn, iconBtn, field, select, guard, toast, sev, cap, num, plural, go, clock, download, copy, split, empty, throttle } from "./core.js";
+import { h, fill, api, on, register, btn, check, iconBtn, field, select, guard, toast, sev, cap, num, plural, go, clock, download, copy, split, empty, throttle } from "./core.js";
 import { onIssues, openIssues, order, sure, openIssue, reportMenu, progressCard, onProgress, newScan } from "./scanner.js";
 import { scope, onScope } from "./flows.js";
 import { cfg, onConfig, saveConfig, openBrowser } from "./proxy.js";
@@ -26,11 +26,11 @@ register({ id: "dashboard", label: "Dashboard", icon: "dashboard", mount(root) {
   const drawStart = () => {
     const has = status.flows > 0, inScope = scope.some(r => !r.exclude);
     const step = (done, title, text, b) => h("li", { class: done ? "done" : "" }, h("i", {}, done ? "✓" : ""), h("div", { class: "grow" }, h("b", {}, title), h("p", {}, text)), b);
-    start.hidden = has && inScope && openIssues().length > 0;
+    start.hidden = has && inScope && status.scanned;
     fill(start, h("header", {}, h("h2", {}, "Get started")), h("ol", { class: "steps" },
       step(has, "Browse the site you are testing", "Opens a browser that already sends its traffic here. Nothing to configure.", btn("Open browser", () => openBrowser(), { class: has ? "" : "primary", icon: "browser" })),
       step(inScope, "Say what you may test", "Attack traffic goes only to hosts in scope.", btn("Set scope", () => go("target", "scope"))),
-      step(openIssues().length > 0, "Scan it", "Finds pages, then checks them for flaws.", btn("New scan", () => newScan("")))));
+      step(status.scanned, "Scan it", "Finds pages, then checks them for flaws.", btn("New scan", () => newScan("")))));
   };
   onScope(drawStart); onStatus(drawStart);
   const scan = h("section", { class: "panel" }, h("header", {}, h("h2", {}, "Scan"), btn("New scan", () => go("scanner", "scan"), { icon: "plus", class: "small" })), progressCard());
@@ -60,7 +60,8 @@ export function setTheme(v) {
 }
 register({ id: "settings", label: "Settings", icon: "settings", bottom: true, mount(root) {
   const pass = h("textarea", { class: "mono", rows: 4, placeholder: "*.bank.example\nupdates.example.com" });
-  onConfig(c => { if (document.activeElement !== pass) pass.value = c.passthrough.join("\n"); });
+  const bg = check("Save the browser's own background traffic", false, guard(v => saveConfig({ keepBackground: v })));
+  onConfig(c => { bg.input.checked = c.keepBackground; if (document.activeElement !== pass) pass.value = c.passthrough.join("\n"); });
   const row = (k, v, c) => h("div", { class: "kvline" }, h("span", { class: "dim" }, k), h("span", { class: "mono" }, v), c && iconBtn("copy", "Copy", () => copy(v)));
   const about = h("div"), proxy = h("div");
   onStatus(s => {
@@ -72,6 +73,7 @@ register({ id: "settings", label: "Settings", icon: "settings", bottom: true, mo
     section("Proxy", proxy, h("div", { class: "row" }, btn("Open browser", () => openBrowser(), { class: "primary", icon: "browser" }), btn("Download certificate", guard(() => download("/ca", "probelight-ca.crt")), { icon: "download" })),
       h("details", {}, h("summary", {}, "Use my own browser instead"), h("ol", {}, h("li", {}, "Set its HTTP and HTTPS proxy to the proxy address above."), h("li", {}, "Download the certificate and add it to that browser as a trusted authority for websites."), h("li", {}, "Remove the certificate when you finish testing.")))),
     section("Leave these hosts alone", h("p", { class: "dim" }, "Their HTTPS traffic passes through without being decrypted or saved. Use this for apps that refuse the Probelight certificate."), pass, h("div", { class: "row" }, btn("Save", guard(async () => { await saveConfig({ passthrough: pass.value.split("\n").map(x => x.trim()).filter(Boolean) }); toast("Saved"); })))),
+    section("Browser background traffic", h("p", { class: "dim" }, "Chrome, Edge and Brave contact their makers for updates, suggestions and safety checks. That traffic still works, but it is left out of the history and the findings unless its host is in scope."), bg),
     section("Appearance", field("Theme", select([["dark", "Dark"], ["light", "Light"], ["system", "Same as this computer"]], localStorage.getItem("theme") || "dark", setTheme))),
     section("About", about, h("p", { class: "dim" }, "To work in a separate project, start Probelight with -project and a file name.")))));
 } });
